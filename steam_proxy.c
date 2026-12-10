@@ -7,7 +7,6 @@
 
 static HINSTANCE g_hInst = NULL;
 HMODULE hReal = NULL;
-FARPROC p[8];
 FARPROC p_real[8];
 static volatile LONG g_jp = -1; /* -1: 未選択, 0: CN, 1: JP */
 static volatile LONG g_cancel = 0; /* 1: 言語選択でキャンセル（最初のSteam API呼び出しで終了） */
@@ -31,45 +30,69 @@ typedef void  (__cdecl *PFN_SteamAPI_Shutdown)(void);
 typedef int   (__cdecl *PFN_SteamAPI_Init)(void);
 typedef void  (__cdecl *PFN_SteamAPI_UnregisterCallback)(void*, int);
 
+static volatile LONG g_real_state = 0; /* 0: 未ロード, 1: ロード中, 2: 完了 */
+static volatile LONG g_selecting = 0; /* 言語選択ダイアログの再入・競合防止 */
+
 static void install_ui_hooks(void);
 static void install_gdi_hooks(void);
 static void ensure_language_selected(void);
 static void apply_jp_mode(void);
+static void load_real(void);
+void* __cdecl wrap_SteamInternal_CreateInterface(const char* a, int* b);
+int   __cdecl wrap_SteamAPI_GetHSteamPipe(void);
+int   __cdecl wrap_SteamAPI_GetHSteamUser(void);
+void  __cdecl wrap_SteamAPI_RunCallbacks(void);
+void  __cdecl wrap_SteamAPI_RegisterCallback(void* a, int b);
+void  __cdecl wrap_SteamAPI_Shutdown(void);
 int   __cdecl wrap_SteamAPI_Init(void);
+void  __cdecl wrap_SteamAPI_UnregisterCallback(void* a, int b);
+
+FARPROC p[8] = {
+    (FARPROC)(void*)wrap_SteamInternal_CreateInterface,
+    (FARPROC)(void*)wrap_SteamAPI_GetHSteamPipe,
+    (FARPROC)(void*)wrap_SteamAPI_GetHSteamUser,
+    (FARPROC)(void*)wrap_SteamAPI_RunCallbacks,
+    (FARPROC)(void*)wrap_SteamAPI_RegisterCallback,
+    (FARPROC)(void*)wrap_SteamAPI_Shutdown,
+    (FARPROC)(void*)wrap_SteamAPI_Init,
+    (FARPROC)(void*)wrap_SteamAPI_UnregisterCallback,
+};
 
 void* __cdecl wrap_SteamInternal_CreateInterface(const char* a, int* b){
     /* エンジンから最初に呼ばれる機会に言語を決定し、即座に日本語モードを適用する */
+    load_real();
     ensure_language_selected();
     if (g_cancel) ExitProcess(0);
     apply_jp_mode();
-    return ((PFN_SteamInternal_CreateInterface)(void*)p_real[0])(a,b);
+    return p_real[0] ? ((PFN_SteamInternal_CreateInterface)(void*)p_real[0])(a,b) : NULL;
 }
-int   __cdecl wrap_SteamAPI_GetHSteamPipe(void){ return ((PFN_SteamAPI_GetHSteamPipe)(void*)p_real[1])(); }
-int   __cdecl wrap_SteamAPI_GetHSteamUser(void){ return ((PFN_SteamAPI_GetHSteamUser)(void*)p_real[2])(); }
-void  __cdecl wrap_SteamAPI_RunCallbacks(void){ ((PFN_SteamAPI_RunCallbacks)(void*)p_real[3])(); }
-void  __cdecl wrap_SteamAPI_RegisterCallback(void* a, int b){ ((PFN_SteamAPI_RegisterCallback)(void*)p_real[4])(a,b); }
+int   __cdecl wrap_SteamAPI_GetHSteamPipe(void){ load_real(); return p_real[1] ? ((PFN_SteamAPI_GetHSteamPipe)(void*)p_real[1])() : 0; }
+int   __cdecl wrap_SteamAPI_GetHSteamUser(void){ load_real(); return p_real[2] ? ((PFN_SteamAPI_GetHSteamUser)(void*)p_real[2])() : 0; }
+void  __cdecl wrap_SteamAPI_RunCallbacks(void){ load_real(); if (p_real[3]) ((PFN_SteamAPI_RunCallbacks)(void*)p_real[3])(); }
+void  __cdecl wrap_SteamAPI_RegisterCallback(void* a, int b){ load_real(); if (p_real[4]) ((PFN_SteamAPI_RegisterCallback)(void*)p_real[4])(a,b); }
 void  __cdecl wrap_SteamAPI_Shutdown(void){
+    load_real();
     if (g_cbtHook) { UnhookWindowsHookEx(g_cbtHook); g_cbtHook = NULL; }
-    ((PFN_SteamAPI_Shutdown)(void*)p_real[5])();
+    if (p_real[5]) ((PFN_SteamAPI_Shutdown)(void*)p_real[5])();
 }
-void  __cdecl wrap_SteamAPI_UnregisterCallback(void* a, int b){ ((PFN_SteamAPI_UnregisterCallback)(void*)p_real[7])(a,b); }
+void  __cdecl wrap_SteamAPI_UnregisterCallback(void* a, int b){ load_real(); if (p_real[7]) ((PFN_SteamAPI_UnregisterCallback)(void*)p_real[7])(a,b); }
 
 static void load_real(void) {
-    if (hReal) return;
-    wchar_t path[MAX_PATH];
-    lstrcpyW(path, g_gameDir);
-    lstrcatW(path, L"\\steam_api_original.dll");
-    hReal = LoadLibraryW(path);
-    if (!hReal) return;
-    for (int i = 0; i < 8; i++) p_real[i] = GetProcAddress(hReal, names[i]);
-    p[0]=(FARPROC)(void*)wrap_SteamInternal_CreateInterface;
-    p[1]=(FARPROC)(void*)wrap_SteamAPI_GetHSteamPipe;
-    p[2]=(FARPROC)(void*)wrap_SteamAPI_GetHSteamUser;
-    p[3]=(FARPROC)(void*)wrap_SteamAPI_RunCallbacks;
-    p[4]=(FARPROC)(void*)wrap_SteamAPI_RegisterCallback;
-    p[5]=(FARPROC)(void*)wrap_SteamAPI_Shutdown;
-    p[6]=(FARPROC)(void*)wrap_SteamAPI_Init;
-    p[7]=(FARPROC)(void*)wrap_SteamAPI_UnregisterCallback;
+    if (InterlockedCompareExchange(&g_real_state, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(&g_real_state, 1, 0) == 0) {
+        wchar_t path[MAX_PATH];
+        lstrcpyW(path, g_gameDir);
+        lstrcatW(path, L"\\steam_api_original.dll");
+        hReal = LoadLibraryW(path);
+        if (hReal) {
+            for (int i = 0; i < 8; i++) p_real[i] = GetProcAddress(hReal, names[i]);
+        }
+        InterlockedExchange(&g_real_state, 2);
+        return;
+    }
+    while (InterlockedCompareExchange(&g_real_state, 0, 0) != 2) {
+        Sleep(0);
+    }
 }
 
 typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
@@ -131,27 +154,33 @@ static wchar_t *wcsistr(const wchar_t *hay, const wchar_t *needle) {
     }
     return NULL;
 }
-static char *stristr(const char *hay, const char *needle) {
-    size_t nl = lstrlenA(needle);
-    if (!nl) return (char*)hay;
-    for (; *hay; hay++) {
-        size_t i = 0;
-        while (i < nl) {
-            char a = hay[i], b = needle[i];
-            if (a >= 'A' && a <= 'Z') a += 32;
-            if (b >= 'A' && b <= 'Z') b += 32;
-            if (a != b) break;
-            i++;
-        }
-        if (i == nl) return (char*)hay;
-    }
-    return NULL;
-}
 static int wstreq(const wchar_t *a, const wchar_t *b) { return a && b && lstrcmpW(a,b)==0; }
+
+static int cmd_has_token(const char *cmd, const char *tok) {
+    size_t tl = (size_t)lstrlenA(tok);
+    const char *p = cmd;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *start = p;
+        char buf[256];
+        size_t n = 0;
+        int in_quote = 0;
+        while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
+            if (*p == '"') { in_quote = !in_quote; p++; continue; }
+            if (n + 1 < sizeof(buf)) buf[n++] = *p;
+            p++;
+        }
+        (void)start;
+        buf[n] = 0;
+        if (n == tl && lstrcmpiA(buf, tok) == 0) return 1;
+    }
+    return 0;
+}
 
 static int has_arg(const char *name) {
     const char *cmd = GetCommandLineA();
-    if (cmd && stristr(cmd, name)) return 1;
+    if (cmd && cmd_has_token(cmd, name)) return 1;
     char env[64];
     DWORD n = GetEnvironmentVariableA("clannad_lang", env, sizeof(env));
     if (n == 0 || n >= sizeof(env)) n = GetEnvironmentVariableA("CLANNAD_LANG", env, sizeof(env));
@@ -357,7 +386,7 @@ static unsigned char *lzss_dec(const unsigned char *src, size_t n, size_t *out_n
 
 static StrMap *g_map=NULL;
 static size_t g_map_n=0;
-static volatile LONG g_map_loaded=0;
+static volatile LONG g_map_loaded=0; /* 0: 未ロード, 1: ロード中, 2: 完了 */
 
 static wchar_t *utf16_to_w(const unsigned char *p, size_t n) {
     size_t len=n/2;
@@ -397,8 +426,10 @@ static void load_dbs_map(const wchar_t *path) {
     ldi_off=dec[20]|dec[21]<<8|dec[22]<<16|(unsigned int)dec[23]<<24;
     text_off=dec[24]|dec[25]<<8|dec[26]<<16|(unsigned int)dec[27]<<24;
     if (!line_count || !data_count || data_count>64 || line_count>200000 ||
-        li_off+line_count*4>dsz || df_off+data_count*8>dsz ||
-        ldi_off+line_count*data_count*4>dsz || text_off>dsz) { free(dec); return; }
+        li_off>dsz || line_count*4>dsz-li_off ||
+        df_off>dsz || data_count*8>dsz-df_off ||
+        ldi_off>dsz || line_count*data_count*4>dsz-ldi_off ||
+        text_off>dsz) { free(dec); return; }
     if (!is_utf) { free(dec); return; }
     int ci=-1,zi=-1;
     for (unsigned int n=0;n<data_count;n++) {
@@ -415,8 +446,8 @@ static void load_dbs_map(const wchar_t *path) {
         unsigned int vo=ldi_off+(m*data_count+ci)*4, zo=ldi_off+(m*data_count+zi)*4;
         unsigned int v=dec[vo]|dec[vo+1]<<8|dec[vo+2]<<16|(unsigned int)dec[vo+3]<<24;
         unsigned int z=dec[zo]|dec[zo+1]<<8|dec[zo+2]<<16|(unsigned int)dec[zo+3]<<24;
+        if (v>dsz-text_off || z>dsz-text_off) continue;
         size_t vp=text_off+v, zp=text_off+z;
-        if (vp>=dsz || zp>=dsz) continue;
         size_t vl=0,zl=0;
         while (vp+vl+1<dsz && !(dec[vp+vl]==0 && dec[vp+vl+1]==0)) vl+=2;
         while (zp+zl+1<dsz && !(dec[zp+zl]==0 && dec[zp+zl+1]==0)) zl+=2;
@@ -429,17 +460,27 @@ static void load_dbs_map(const wchar_t *path) {
 }
 
 static void ensure_map_loaded(void) {
-    if (InterlockedCompareExchange(&g_map_loaded,1,0)!=0) return;
-    static const wchar_t *names[]={L"text20.dbs",L"text22.dbs",L"text23.dbs",NULL};
-    wchar_t path[MAX_PATH];
-    for (int i=0;names[i];i++) {
-        lstrcpyW(path,g_gameDir); lstrcatW(path,L"\\dat\\"); lstrcatW(path,names[i]);
-        load_dbs_map(path);
-        lstrcpyW(path,g_gameDir); lstrcatW(path,L"\\dat_jp\\"); lstrcatW(path,names[i]);
-        load_dbs_map(path);
+    if (InterlockedCompareExchange(&g_map_loaded, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(&g_map_loaded, 1, 0) == 0) {
+        static const wchar_t *names[]={L"text20.dbs",L"text22.dbs",L"text23.dbs",NULL};
+        wchar_t path[MAX_PATH];
+        for (int i=0;names[i];i++) {
+            lstrcpyW(path,g_gameDir); lstrcatW(path,L"\\dat\\"); lstrcatW(path,names[i]);
+            load_dbs_map(path);
+            lstrcpyW(path,g_gameDir); lstrcatW(path,L"\\dat_jp\\"); lstrcatW(path,names[i]);
+            load_dbs_map(path);
+        }
+        StrMap *shrunk=(StrMap*)realloc(g_map,(g_map_n+1)*sizeof(StrMap));
+        if (shrunk) {
+            g_map=shrunk;
+            g_map[g_map_n].cn=NULL; g_map[g_map_n].jp=NULL;
+        }
+        InterlockedExchange(&g_map_loaded, 2);
+        return;
     }
-    g_map=realloc(g_map,(g_map_n+1)*sizeof(StrMap));
-    if (g_map) { g_map[g_map_n].cn=NULL; g_map[g_map_n].jp=NULL; }
+    while (InterlockedCompareExchange(&g_map_loaded, 0, 0) != 2) {
+        Sleep(0);
+    }
 }
 
 
@@ -578,6 +619,20 @@ static BOOL CALLBACK translate_child_text(HWND hwnd, LPARAM unused) {
     return TRUE;
 }
 
+static void translate_dlg_button(HWND hwnd, int id, const wchar_t *const *needles, const wchar_t *jp_label) {
+    HWND hBtn = GetDlgItem(hwnd, id);
+    if (!hBtn || !Real_GetWindowTextW) return;
+    wchar_t text[64];
+    if (!Real_GetWindowTextW(hBtn, text, 64)) return;
+    for (int i = 0; needles[i]; i++) {
+        if (wcsstr(text, needles[i])) {
+            Real_SetWindowTextW(hBtn, jp_label);
+            return;
+        }
+    }
+    translate_window_text(hBtn);
+}
+
 static void translate_dialog_and_children(HWND hwnd) {
     if (InterlockedCompareExchange(&g_in_translate, 1, 0) != 0) return;
     wchar_t dlgTitle[128];
@@ -588,50 +643,14 @@ static void translate_dialog_and_children(HWND hwnd) {
     EnumChildWindows(hwnd, translate_child_text, 0);
     if (needFit) fit_dialog_layout(hwnd);
 
-    HWND hYes = GetDlgItem(hwnd, IDYES);
-    if (hYes) {
-        wchar_t text[64];
-        if (Real_GetWindowTextW && Real_GetWindowTextW(hYes, text, 64)) {
-            if (wcsstr(text, L"是") || wcsstr(text, L"Yes") || wcsstr(text, L"yes")) {
-                Real_SetWindowTextW(hYes, L"はい(Y)");
-            } else {
-                translate_window_text(hYes);
-            }
-        }
-    }
-    HWND hNo = GetDlgItem(hwnd, IDNO);
-    if (hNo) {
-        wchar_t text[64];
-        if (Real_GetWindowTextW && Real_GetWindowTextW(hNo, text, 64)) {
-            if (wcsstr(text, L"否") || wcsstr(text, L"非") || wcsstr(text, L"No") || wcsstr(text, L"no")) {
-                Real_SetWindowTextW(hNo, L"いいえ(N)");
-            } else {
-                translate_window_text(hNo);
-            }
-        }
-    }
-    HWND hOk = GetDlgItem(hwnd, IDOK);
-    if (hOk) {
-        wchar_t text[64];
-        if (Real_GetWindowTextW && Real_GetWindowTextW(hOk, text, 64)) {
-            if (wcsstr(text, L"确") || wcsstr(text, L"確")) {
-                Real_SetWindowTextW(hOk, L"OK");
-            } else {
-                translate_window_text(hOk);
-            }
-        }
-    }
-    HWND hCancel = GetDlgItem(hwnd, IDCANCEL);
-    if (hCancel) {
-        wchar_t text[64];
-        if (Real_GetWindowTextW && Real_GetWindowTextW(hCancel, text, 64)) {
-            if (wcsstr(text, L"取") || wcsstr(text, L"消") || wcsstr(text, L"关") || wcsstr(text, L"關")) {
-                Real_SetWindowTextW(hCancel, L"キャンセル");
-            } else {
-                translate_window_text(hCancel);
-            }
-        }
-    }
+    static const wchar_t *const kYesNeedles[] = { L"是", L"Yes", L"yes", NULL };
+    static const wchar_t *const kNoNeedles[] = { L"否", L"非", L"No", L"no", NULL };
+    static const wchar_t *const kOkNeedles[] = { L"确", L"確", NULL };
+    static const wchar_t *const kCancelNeedles[] = { L"取", L"消", L"关", L"關", NULL };
+    translate_dlg_button(hwnd, IDYES, kYesNeedles, L"はい(Y)");
+    translate_dlg_button(hwnd, IDNO, kNoNeedles, L"いいえ(N)");
+    translate_dlg_button(hwnd, IDOK, kOkNeedles, L"OK");
+    translate_dlg_button(hwnd, IDCANCEL, kCancelNeedles, L"キャンセル");
 
     InterlockedExchange(&g_in_translate, 0);
 }
@@ -670,7 +689,7 @@ static int min_width_for(HWND ctrl) {
     if (old) SelectObject(dc, old);
     ReleaseDC(ctrl, dc);
     int pad;
-    if (cls_is(ctrl, L"Button")) pad = is_groupbox(ctrl) ? 24 : 24;
+    if (cls_is(ctrl, L"Button")) pad = 24;
     else if (cls_is(ctrl, L"ComboBox")) pad = 28;
     else if (cls_is(ctrl, L"Static")) pad = 4;
     else if (cls_is(ctrl, L"Edit")) pad = 8;
@@ -783,93 +802,61 @@ HWND WINAPI Hook_CreateDialogParamW(HINSTANCE instance, LPCWSTR templ, HWND pare
     return hwnd;
 }
 
+typedef struct {
+    const wchar_t *from;
+    const wchar_t *to;
+    int check_exists;
+    int keep_tail;
+} PathRewriteRule;
+
+static const PathRewriteRule kPathRewriteRules[] = {
+    { L"savedata_zh", L"savedata_jp", 0, 1 },
+    { L"SceneZH.pck", L"SceneJP.pck", 1, 0 },
+    { L"GameexeZH.dat", L"GameexeJP.dat", 1, 0 },
+    { L"NotoSansMonoCJKsc-Regular.otf", L"NotoSansMonoCJKjp-Regular.otf", 1, 0 },
+    { L"\\g00\\", L"\\g00_jp\\", 1, 1 },
+    { L"/g00\\",  L"/g00_jp\\",  1, 1 },
+    { L"\\g00/",  L"\\g00_jp/",  1, 1 },
+    { L"/g00/",   L"/g00_jp/",   1, 1 },
+    { L"\\dat\\", L"\\dat_jp\\", 1, 1 },
+    { L"/dat\\",  L"/dat_jp\\",  1, 1 },
+    { L"\\dat/",  L"\\dat_jp/",  1, 1 },
+    { L"/dat/",   L"/dat_jp/",   1, 1 },
+    { L"\\mov\\", L"\\mov_jp\\", 1, 1 },
+    { L"/mov\\",  L"/mov_jp\\",  1, 1 },
+    { L"\\mov/",  L"\\mov_jp/",  1, 1 },
+    { L"/mov/",   L"/mov_jp/",   1, 1 },
+    { NULL, NULL, 0, 0 }
+};
+
 static int rewrite_w(LPCWSTR in, wchar_t *out, size_t cap) {
-    if (g_jp != 1 || !in) return 0;
-    wchar_t *save = wcsistr(in, L"savedata_zh");
-    if (save) {
-        size_t pre = (size_t)(save - in); const wchar_t *to = L"savedata_jp";
-        size_t rest = lstrlenW(save + 11);
-        if (pre + lstrlenW(to) + rest + 1 >= cap) return 0;
-        lstrcpynW(out, in, (int)pre + 1); lstrcatW(out, to); lstrcatW(out, save + 11);
-        return 1;
+    if (!in) return 0;
+    if (g_jp == -1 && !g_cancel) {
+        ensure_language_selected();
+        if (g_cancel) ExitProcess(0);
     }
-    wchar_t *scene = wcsistr(in, L"SceneZH.pck");
-    if (scene) {
-        size_t pre = (size_t)(scene - in); const wchar_t *suf = L"SceneJP.pck";
-        if (pre + lstrlenW(suf) + 1 >= cap) return 0;
-        lstrcpynW(out, in, (int)pre + 1); lstrcatW(out, suf);
-        return file_exists_w(out) ? 1 : 0;
-    }
-    wchar_t *pos = wcsistr(in, L"GameexeZH.dat");
-    if (pos) {
-        size_t pre = (size_t)(pos - in); const wchar_t *suf = L"GameexeJP.dat";
-        if (pre + lstrlenW(suf) + 1 >= cap) return 0;
-        lstrcpynW(out, in, (int)pre + 1); lstrcatW(out, suf);
-        return file_exists_w(out) ? 1 : 0;
-    }
-    pos = wcsistr(in, L"NotoSansMonoCJKsc-Regular.otf");
-    if (pos) {
-        size_t pre = (size_t)(pos - in); const wchar_t *suf = L"NotoSansMonoCJKjp-Regular.otf";
-        if (pre + lstrlenW(suf) + 1 >= cap) return 0;
-        lstrcpynW(out, in, (int)pre + 1); lstrcatW(out, suf);
-        return file_exists_w(out) ? 1 : 0;
-    }
-    const wchar_t *froms[] = { L"\\g00\\", L"/g00\\", L"\\g00/", L"/g00/", L"\\dat\\", L"/dat\\", L"\\dat/", L"/dat/", L"\\mov\\", L"/mov\\", L"\\mov/", L"/mov/", NULL };
-    const wchar_t *tos[]   = { L"\\g00_jp\\", L"/g00_jp\\", L"\\g00_jp/", L"/g00_jp/", L"\\dat_jp\\", L"/dat_jp\\", L"\\dat_jp/", L"/dat_jp/", L"\\mov_jp\\", L"/mov_jp\\", L"\\mov_jp/", L"/mov_jp/", NULL };
-    for (int i = 0; froms[i]; i++) {
-        wchar_t *p = wcsistr(in, froms[i]); if (!p) continue;
-        size_t pre = (size_t)(p - in), fl = lstrlenW(froms[i]), rest = lstrlenW(p + fl);
-        if (pre + lstrlenW(tos[i]) + rest + 1 >= cap) return 0;
-        lstrcpynW(out, in, (int)pre + 1); lstrcatW(out, tos[i]); lstrcatW(out, p + fl);
-        return file_exists_w(out) ? 1 : 0;
+    if (g_jp != 1) return 0;
+    for (int i = 0; kPathRewriteRules[i].from; i++) {
+        const PathRewriteRule *r = &kPathRewriteRules[i];
+        wchar_t *p = wcsistr(in, r->from);
+        if (!p) continue;
+        size_t pre = (size_t)(p - in);
+        size_t to_len = (size_t)lstrlenW(r->to);
+        size_t rest_len = r->keep_tail ? (size_t)lstrlenW(p + lstrlenW(r->from)) : 0;
+        if (pre + to_len + rest_len + 1 >= cap) return 0;
+        lstrcpynW(out, in, (int)pre + 1);
+        lstrcatW(out, r->to);
+        if (r->keep_tail) lstrcatW(out, p + lstrlenW(r->from));
+        return r->check_exists ? (file_exists_w(out) ? 1 : 0) : 1;
     }
     return 0;
 }
 static int rewrite_a(LPCSTR in, char *out, size_t cap) {
-    if (g_jp != 1 || !in) return 0;
-    char *save = stristr(in, "savedata_zh");
-    if (save) {
-        size_t pre = (size_t)(save - in); const char *to = "savedata_jp";
-        size_t rest = lstrlenA(save + 11);
-        if (pre + lstrlenA(to) + rest + 1 >= cap) return 0;
-        lstrcpynA(out, in, (int)pre + 1); lstrcatA(out, to); lstrcatA(out, save + 11);
-        return 1;
-    }
-    char *scene = stristr(in, "SceneZH.pck");
-    if (scene) {
-        size_t pre = (size_t)(scene - in); const char *suf = "SceneJP.pck";
-        if (pre + lstrlenA(suf) + 1 >= cap) return 0;
-        lstrcpynA(out, in, (int)pre + 1); lstrcatA(out, suf);
-        wchar_t w[MAX_PATH*2]; MultiByteToWideChar(CP_ACP,0,out,-1,w,MAX_PATH*2);
-        return file_exists_w(w) ? 1 : 0;
-    }
-    char *pos = stristr(in, "GameexeZH.dat");
-    if (pos) {
-        size_t pre = (size_t)(pos - in); const char *suf = "GameexeJP.dat";
-        if (pre + lstrlenA(suf) + 1 >= cap) return 0;
-        lstrcpynA(out, in, (int)pre + 1); lstrcatA(out, suf);
-        wchar_t w[MAX_PATH*2]; MultiByteToWideChar(CP_ACP,0,out,-1,w,MAX_PATH*2);
-        return file_exists_w(w) ? 1 : 0;
-    }
-    pos = stristr(in, "NotoSansMonoCJKsc-Regular.otf");
-    if (pos) {
-        size_t pre = (size_t)(pos - in); const char *suf = "NotoSansMonoCJKjp-Regular.otf";
-        if (pre + lstrlenA(suf) + 1 >= cap) return 0;
-        lstrcpynA(out, in, (int)pre + 1); lstrcatA(out, suf);
-        wchar_t w[MAX_PATH*2]; MultiByteToWideChar(CP_ACP,0,out,-1,w,MAX_PATH*2);
-        return file_exists_w(w) ? 1 : 0;
-    }
-    const char *froms[] = { "\\g00\\", "/g00\\", "\\g00/", "/g00/", "\\dat\\", "/dat\\", "\\dat/", "/dat/", "\\mov\\", "/mov\\", "\\mov/", "/mov/", NULL };
-    const char *tos[]   = { "\\g00_jp\\", "/g00_jp\\", "\\g00_jp/", "/g00_jp/", "\\dat_jp\\", "/dat_jp\\", "\\dat_jp/", "/dat_jp/", "\\mov_jp\\", "/mov_jp\\", "\\mov_jp/", "/mov_jp/", NULL };
-    for (int i = 0; froms[i]; i++) {
-        char *p = stristr(in, froms[i]); if (!p) continue;
-        size_t pre = (size_t)(p - in), fl = lstrlenA(froms[i]), rest = lstrlenA(p + fl);
-        if (pre + lstrlenA(tos[i]) + rest + 1 >= cap) return 0;
-        lstrcpynA(out, in, (int)pre + 1); lstrcatA(out, tos[i]); lstrcatA(out, p + fl);
-        wchar_t w[MAX_PATH*2]; MultiByteToWideChar(CP_ACP,0,out,-1,w,MAX_PATH*2);
-        return file_exists_w(w) ? 1 : 0;
-    }
-    return 0;
+    if (!in) return 0;
+    wchar_t w_in[MAX_PATH * 2], w_out[MAX_PATH * 2];
+    if (!MultiByteToWideChar(CP_ACP, 0, in, -1, w_in, MAX_PATH * 2)) return 0;
+    if (!rewrite_w(w_in, w_out, MAX_PATH * 2)) return 0;
+    return WideCharToMultiByte(CP_ACP, 0, w_out, -1, out, (int)cap, NULL, NULL) > 0 ? 1 : 0;
 }
 
 HANDLE WINAPI Hook_CreateFileW(LPCWSTR n,DWORD a,DWORD b,LPSECURITY_ATTRIBUTES c,DWORD d,DWORD e,HANDLE f){
@@ -1073,30 +1060,31 @@ static void choose_language_noninteractive(void) {
 
 static void ensure_language_selected(void) {
     if (g_jp != -1 || g_cancel) return;
-    int r = MessageBoxW(NULL,
-        L"CLANNAD をどちらで起動しますか？\n\n"
-        L"「はい」: 日本語版 (g00_jp / dat_jp / mov_jp)\n"
-        L"「いいえ」: 中国語版 (元のまま)\n"
-        L"「キャンセル」: 起動しない",
-        L"CLANNAD 起動選択",
-        MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST);
-    if (r == IDCANCEL) { g_cancel = 1; return; }
-    g_jp = (r == IDYES) ? 1 : 0;
-    apply_jp_mode();
-}
-
-/* 未決定なら最速でダイアログを出す（DllMain からも呼ぶ） */
-static void early_language_select(void) {
-    if (g_jp != -1 || g_cancel) return;
-    if (!GetModuleHandleW(L"USER32.dll")) return;  /* まだ USER32 未ロードなら後段に任せる */
-    ensure_language_selected();
+    if (InterlockedCompareExchange(&g_selecting, 1, 0) != 0) return;
+    if (g_jp == -1 && !g_cancel) {
+        PFN_MessageBoxW mb = Real_MessageBoxW ? Real_MessageBoxW : MessageBoxW;
+        int r = mb(NULL,
+            L"CLANNAD をどちらで起動しますか？\n\n"
+            L"「はい」: 日本語版 (g00_jp / dat_jp / mov_jp)\n"
+            L"「いいえ」: 中国語版 (元のまま)\n"
+            L"「キャンセル」: 起動しない",
+            L"CLANNAD 起動選択",
+            MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST);
+        if (r == IDCANCEL) { g_cancel = 1; }
+        else {
+            g_jp = (r == IDYES) ? 1 : 0;
+            apply_jp_mode();
+        }
+    }
+    InterlockedExchange(&g_selecting, 0);
 }
 
 int   __cdecl wrap_SteamAPI_Init(void){
+    load_real();
     ensure_language_selected();
     if (g_cancel) ExitProcess(0);
     apply_jp_mode();
-    int r = ((PFN_SteamAPI_Init)(void*)p_real[6])();
+    int r = p_real[6] ? ((PFN_SteamAPI_Init)(void*)p_real[6])() : 0;
     apply_jp_mode();
     return r;
 }
@@ -1107,11 +1095,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_hInst = hinst;
         DisableThreadLibraryCalls(hinst);
         GetModuleFileNameW(NULL, g_gameDir, MAX_PATH); PathRemoveFileSpecW(g_gameDir);
-        load_real();
         install_file_hooks();
         choose_language_noninteractive();
-        /* 処理の最初（DLL読み込み時）に言語選択ダイアログを出す */
-        early_language_select();
         apply_jp_mode();
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_cbtHook) {

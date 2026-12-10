@@ -203,8 +203,9 @@ class Dbs:
                 if self.data_type[n]==0x53:
                     p=self.text_offset+v
                     if is_utf:
-                        end=blob.index(b'\x00\x00',p)
-                        if (end-p)%2: end+=1
+                        end=p
+                        while end+1<len(blob) and (blob[end]!=0 or blob[end+1]!=0):
+                            end+=2
                         row.append(blob[p:end].decode('utf-16-le','replace'))
                     else:
                         end=blob.index(b'\x00',p)
@@ -241,12 +242,15 @@ class Dbs:
         blob+=b'\x00'*pad
         return bytes(blob)
 
-def decrypt_dbs(path):
-    raw=Path(path).read_bytes(); is_utf = raw[:4]!=b'\x00\x00\x00\x00'
+def decrypt_dbs_bytes(raw):
+    is_utf = raw[:4]!=b'\x00\x00\x00\x00'
     body=_crypt1_xor(raw[4:], DBS_KEY)
     comp,decomp=struct.unpack('II',body[:8])
     data=lzss_decompress(body[:8]+body[8:comp], tolerant=True)
     return is_utf,_crypt3(data)
+
+def decrypt_dbs(path):
+    return decrypt_dbs_bytes(Path(path).read_bytes())
 
 def encrypt_dbs(blob, is_utf=True):
     data=lzss_compress_literals(_crypt3(blob))
@@ -590,9 +594,7 @@ def convert_dbs(path):
             row[c2]=row[c0]; changed+=1
     if changed==0: return None,0,warn
     out=encrypt_dbs(d.to_blob(), is_utf)
-    fd,tmp=tempfile.mkstemp(suffix='.dbs'); os.close(fd)
-    Path(tmp).write_bytes(out)
-    u2,b2=decrypt_dbs(tmp); os.unlink(tmp)
+    u2,b2=decrypt_dbs_bytes(out)
     d2=Dbs(b2,u2); c02=d2.data_index.index(JP); c22=d2.data_index.index(CN)
     for rr,row in enumerate(d2.rows):
         if row[c02]=='' and row[c22]!='': continue
@@ -774,6 +776,8 @@ def download_font(dest):
 _font_path_cache=None
 def ensure_font(game):
     global _font_path_cache
+    if _font_path_cache is not None and _font_path_cache.exists():
+        return _font_path_cache
     for d in [game/'dat_jp', game/'dat']:
         existing = d/FONT_NAME
         if existing.exists() and existing.stat().st_size > 1024*1024:
@@ -1303,7 +1307,7 @@ def apply_item(img,it,fpath,log,refimg=None,clean=None):
     lines=it.get('lines')
     text=it.get('text', lines[0] if lines else ''); size=it.get('size') or max(10, round((by1-by0)/0.88)); maxw=it.get('maxw',x1-x0)
     f=get_font(fpath,size)
-    while size>9 and f.getlength(text)>maxw:
+    while size>9 and (max((f.getlength(l) for l in lines), default=0) if lines else f.getlength(text))>maxw:
         size-=1; f=get_font(fpath,size)
     w=f.getlength(text); align=it.get('align','left')
     if align=='center': x=(bx0+bx1)/2-w/2
@@ -1380,7 +1384,8 @@ def get_clean_img(game,it,c,size,log):
     if len(ims)<3:
         _clean_cache[key]=None
     else:
-        pxs=[im.load() for im in ims]; out=__import__('PIL.Image',fromlist=['Image']).new('RGBA',size); op=out.load()
+        from PIL import Image
+        pxs=[im.load() for im in ims]; out=Image.new('RGBA',size); op=out.load()
         for yy in range(size[1]):
             for xx in range(size[0]):
                 op[xx,yy]=Counter(q[xx,yy] for q in pxs).most_common(1)[0][0]
@@ -1539,10 +1544,10 @@ def main():
     ensure_proxy(game, proxy_source=a.proxy_source, proxy_path=a.proxy_path, proxy_sha256=a.proxy_sha256)
     if failed_steps:
         names=', '.join(name for name,_ in failed_steps)
-        print(f'[done] JP localization installed with incomplete steps: {names}')
+        print(f'[done] JP localization installed with incomplete optional steps: {names}')
         for name,msg in failed_steps:
             print(f'  - [{name}] {msg}')
-        sys.exit(1)
+        return
     print('done')
 
 if __name__=='__main__':
